@@ -23,6 +23,15 @@ pub const Properties = packed struct(u16) {
     /// Emoji VS compatibility
     emoji_vs_base: bool = false,
 
+    /// Whether the code point takes its own cell even where it continues a
+    /// grapheme cluster: a letter or spacing mark of an abugida (Bengali,
+    /// Devanagari, Thai, ...) that has a width of its own. Shells and other
+    /// programs count such a code point as one column (wcwidth), so a
+    /// syllable like স্ত্রী is 4 columns wide; giving the code point its own
+    /// cell keeps the grid in step with that count. The font shaper still
+    /// draws the syllable as one unit across those cells.
+    own_cell_in_grapheme: bool = false,
+
     /// Explicit padding to give the struct a power-of-two backing integer.
     /// This is a performance workaround: with a non-power-of-two backing
     /// integer (u9), Zig 0.16 lowers loads/stores of this struct through
@@ -31,14 +40,15 @@ pub const Properties = packed struct(u16) {
     /// stack round-trips in hot paths like `graphemeBreak`. See
     /// https://github.com/ziglang/zig/issues/21891 for the upstream issue.
     /// The size of the lookup table is unchanged (@sizeOf was already 2).
-    _padding: u7 = 0,
+    _padding: u6 = 0,
 
     // Needed for lut.Generator
     pub fn eql(a: Properties, b: Properties) bool {
         return a.width == b.width and
             a.width_zero_in_grapheme == b.width_zero_in_grapheme and
             a.grapheme_break == b.grapheme_break and
-            a.emoji_vs_base == b.emoji_vs_base;
+            a.emoji_vs_base == b.emoji_vs_base and
+            a.own_cell_in_grapheme == b.own_cell_in_grapheme;
     }
 
     // Needed for lut.Generator
@@ -52,12 +62,14 @@ pub const Properties = packed struct(u16) {
             \\    .width_zero_in_grapheme= {},
             \\    .grapheme_break= .{s},
             \\    .emoji_vs_base= {},
+            \\    .own_cell_in_grapheme= {},
             \\}}
         , .{
             self.width,
             self.width_zero_in_grapheme,
             @tagName(self.grapheme_break),
             self.emoji_vs_base,
+            self.own_cell_in_grapheme,
         });
     }
 };

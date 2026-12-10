@@ -32,6 +32,30 @@ pub fn get(cp: u21) Properties {
             grapheme_break != .emoji_modifier,
         .grapheme_break = grapheme_break,
         .emoji_vs_base = uucode.get(.is_emoji_vs_base, cp),
+        .own_cell_in_grapheme = ownCellInGrapheme(cp),
+    };
+}
+
+/// A letter (Lo) or spacing mark (Mc) with a width of its own that
+/// Unicode nonetheless joins to the code point before it: a consonant
+/// after a virama (GB9c), a spacing vowel sign (GB9a) or a spacing mark
+/// that Unicode classes as Extend (GB9, e.g. Bengali U+09BE). This is what
+/// makes a syllable of an abugida one grapheme cluster. Emoji (So, Sk),
+/// Hangul jamo (L, V, T) and nonspacing marks are not included.
+fn ownCellInGrapheme(cp: u21) bool {
+    if (uucode.get(.width, cp) == 0) return false;
+    if (uucode.get(.wcwidth_zero_in_grapheme, cp)) return false;
+    switch (uucode.get(.general_category, cp)) {
+        .letter_other, .mark_spacing_combining => {},
+        else => return false,
+    }
+    return switch (uucode.get(.grapheme_break_no_control, cp)) {
+        .other,
+        .spacing_mark,
+        .indic_conjunct_break_extend,
+        .indic_conjunct_break_consonant,
+        => true,
+        else => false,
     };
 }
 

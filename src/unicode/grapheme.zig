@@ -1,5 +1,6 @@
 const std = @import("std");
 const table = @import("props_table.zig").table;
+const Properties = @import("props.zig").Properties;
 const uucode = @import("uucode");
 
 /// Width change requested by a codepoint that continues a grapheme cluster.
@@ -51,6 +52,27 @@ pub inline fn graphemeBreak(
     ];
     state.* = value.state;
     return value.result;
+}
+
+/// Determines if a codepoint starts a new terminal cell after the one
+/// before it, given the properties of both. This is a grapheme break, or a
+/// codepoint that Unicode joins to the cluster but that has a width of its
+/// own (`Properties.own_cell_in_grapheme`): the consonants and spacing
+/// vowel signs of an abugida. Each of those takes a cell, so a syllable is
+/// as many cells wide as wcwidth counts it. Like graphemeBreak, this must
+/// be called sequentially maintaining the state between calls.
+pub inline fn cellBreak(
+    p1: Properties,
+    p2: Properties,
+    state: *uucode.grapheme.BreakState,
+) bool {
+    if (graphemeBreak(p1.grapheme_break, p2.grapheme_break, state)) return true;
+    if (!p2.own_cell_in_grapheme) return false;
+
+    // The second codepoint starts a cell, so what follows continues a
+    // cluster that starts with it.
+    state.* = .default;
+    return true;
 }
 
 /// Returns the width effect of appending cp after prev within a grapheme.
@@ -123,11 +145,7 @@ pub fn graphemeWidth(comptime T: type, cps: []const T) GraphemeWidth {
 
         const cp: u21 = @intCast(cps[len]);
         const state_before = state;
-        if (graphemeBreak(
-            table.get(prev).grapheme_break,
-            table.get(cp).grapheme_break,
-            &state,
-        )) break;
+        if (cellBreak(table.get(prev), table.get(cp), &state)) break;
 
         switch (graphemeWidthEffect(prev, cp)) {
             .ignore => state = state_before,
@@ -411,6 +429,7 @@ test "grapheme width: spacing marks can widen narrow clusters" {
         const cp: u21 = @intCast(cp_usize);
         const props = table.get(cp);
         if (props.width != 1 or props.width_zero_in_grapheme) continue;
+        if (props.own_cell_in_grapheme) continue;
 
         var state: uucode.grapheme.BreakState = .default;
         if (!graphemeBreak(
@@ -428,6 +447,28 @@ test "grapheme width: spacing marks can widen narrow clusters" {
     try testing.expectEqual(@as(u2, 1), table.get(cp).width);
     try testing.expect(!table.get(cp).width_zero_in_grapheme);
     try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 'a', cp }));
+}
+
+test "grapheme width: abugida letters and spacing signs take their own cell" {
+    const testing = std.testing;
+
+    // স্ত্রী: স + virama is one cell; ত starts the next (GB9c joins it).
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 1 }, graphemeWidth(u21, &.{ 0x09B8, 0x09CD, 0x09A4, 0x09CD, 0x09B0, 0x09C0 }));
+    // মা: the vowel sign AA is Grapheme_Extend but spacing.
+    try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 1 }, graphemeWidth(u21, &.{ 0x09AE, 0x09BE }));
+    // মি: the vowel sign I is a SpacingMark.
+    try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 1 }, graphemeWidth(u21, &.{ 0x09AE, 0x09BF }));
+    // মুঁ: nonspacing signs stay in the cell.
+    try testing.expectEqual(GraphemeWidth{ .len = 3, .width = 1 }, graphemeWidth(u21, &.{ 0x09AE, 0x09C1, 0x0981 }));
+    // क्‍ष
+    try testing.expectEqual(GraphemeWidth{ .len = 3, .width = 1 }, graphemeWidth(u21, &.{ 0x0915, 0x094D, 0x200D, 0x0937 }));
+    // Thai กำ: SARA AM is a spacing letter.
+    try testing.expectEqual(GraphemeWidth{ .len = 1, .width = 1 }, graphemeWidth(u21, &.{ 0x0E01, 0x0E33 }));
+
+    // Emoji, flags and Hangul are unchanged.
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x1F44B, 0x1F3FF }));
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x1F1E6, 0x1F1E7 }));
+    try testing.expectEqual(GraphemeWidth{ .len = 2, .width = 2 }, graphemeWidth(u21, &.{ 0x1100, 0x1161 }));
 }
 
 test "grapheme width: segmentation" {

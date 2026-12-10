@@ -7,6 +7,7 @@ pub const Properties = @import("props.zig").Properties;
 pub const GraphemeWidthEffect = grapheme.GraphemeWidthEffect;
 pub const GraphemeWidth = grapheme.GraphemeWidth;
 pub const graphemeBreak = grapheme.graphemeBreak;
+pub const cellBreak = grapheme.cellBreak;
 pub const graphemeWidth = grapheme.graphemeWidth;
 pub const graphemeWidthEffect = grapheme.graphemeWidthEffect;
 

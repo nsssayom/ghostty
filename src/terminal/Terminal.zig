@@ -830,9 +830,9 @@ fn printSliceFast(
         // A simple single-codepoint previous cell: print() would run
         // exactly this break check from the default state.
         var state: uucode.grapheme.BreakState = .default;
-        if (!unicode.graphemeBreak(
-            unicode.table.get(prev.content.codepoint.data).grapheme_break,
-            unicode.table.get(@intCast(cp0)).grapheme_break,
+        if (!unicode.cellBreak(
+            unicode.table.get(prev.content.codepoint.data),
+            unicode.table.get(@intCast(cp0)),
             &state,
         )) return 0;
     } else if (grapheme_cluster) {
@@ -1064,9 +1064,9 @@ fn printSliceFill(
             if (cp > 0xFF and allow_unicode and printSliceEligible(cp, width)) {
                 if (!grapheme_cluster) continue;
                 var state: uucode.grapheme.BreakState = .default;
-                if (unicode.graphemeBreak(
-                    unicode.table.get(@intCast(cps[idx - 1])).grapheme_break,
-                    unicode.table.get(@intCast(cp)).grapheme_break,
+                if (unicode.cellBreak(
+                    unicode.table.get(@intCast(cps[idx - 1])),
+                    unicode.table.get(@intCast(cp)),
                     &state,
                 )) continue;
             }
@@ -1635,11 +1635,7 @@ inline fn printSliceTransition(
     // print() never clusters codepoints up to 0xFF.
     if (grapheme_cluster and cp > 0xFF) {
         var state: uucode.grapheme.BreakState = .default;
-        if (!unicode.graphemeBreak(
-            prev_props.grapheme_break,
-            props.grapheme_break,
-            &state,
-        )) return null;
+        if (!unicode.cellBreak(prev_props, props, &state)) return null;
     }
 
     return prev_props;
@@ -1783,11 +1779,7 @@ const PrintSliceMixedRow = struct {
             if (comptime grapheme_cluster) {
                 // print() never clusters codepoints up to 0xFF.
                 var brk_state: uucode.grapheme.BreakState = .default;
-                const brk = unicode.graphemeBreak(
-                    prev.grapheme_break,
-                    cur.grapheme_break,
-                    &brk_state,
-                );
+                const brk = unicode.cellBreak(prev, cur, &brk_state);
                 eligible &= @intFromBool(brk) | @intFromBool(cp <= 0xFF);
             }
             if (eligible == 0) return .done;
@@ -1997,9 +1989,9 @@ pub fn print(self: *Terminal, c: u21) !void {
             }
 
             // log.debug("cp1={x} cp2={x} end", .{ previous_codepoint, c });
-            break :brk unicode.graphemeBreak(
-                unicode.table.get(previous_codepoint).grapheme_break,
-                unicode.table.get(c).grapheme_break,
+            break :brk unicode.cellBreak(
+                unicode.table.get(previous_codepoint),
+                unicode.table.get(c),
                 &state,
             );
         };
@@ -7867,41 +7859,76 @@ test "Terminal: print grapheme ò (o with nonspacing mark) should be narrow" {
     }
 }
 
-test "Terminal: print Devanagari grapheme should be wide" {
+test "Terminal: print Devanagari conjunct takes a cell per letter" {
     var t = try init(testing.io, testing.allocator, .{ .rows = 5, .cols = 5 });
     defer t.deinit(testing.allocator);
 
     // Enable grapheme clustering
     t.modes.set(.grapheme_cluster, true);
 
-    // क्‍ष
+    // क्‍ष: one grapheme cluster, but two letters with a width of their own,
+    // so two cells as wcwidth counts it. The virama and ZWJ stay with KA.
     try t.print(0x0915);
     try t.print(0x094D);
     try t.print(0x200D);
     try t.print(0x0937);
 
-    // We should have 2 cells taken up. It is one character but "wide".
     try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
 
-    // Assert various properties about our screen to verify
-    // we have all expected cells.
     {
         const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = 0, .y = 0 } }).?;
         const cell = list_cell.cell;
         try testing.expectEqual(@as(u21, 0x0915), cell.content.codepoint.data);
         try testing.expect(cell.hasGrapheme());
-        try testing.expectEqualSlices(u21, &.{ 0x094D, 0x200D, 0x0937 }, list_cell.node.page().lookupGrapheme(cell).?);
-        try testing.expectEqual(Cell.Wide.wide, cell.wide);
+        try testing.expectEqualSlices(u21, &.{ 0x094D, 0x200D }, list_cell.node.page().lookupGrapheme(cell).?);
+        try testing.expectEqual(Cell.Wide.narrow, cell.wide);
     }
     {
         const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = 1, .y = 0 } }).?;
         const cell = list_cell.cell;
-        try testing.expectEqual(Cell.Wide.spacer_tail, cell.wide);
+        try testing.expectEqual(@as(u21, 0x0937), cell.content.codepoint.data);
+        try testing.expect(!cell.hasGrapheme());
+        try testing.expectEqual(Cell.Wide.narrow, cell.wide);
     }
 }
 
-test "Terminal: print Devanagari grapheme should be wide on next line" {
+test "Terminal: print Bengali syllables as wide as wcwidth" {
+    var t = try init(testing.io, testing.allocator, .{ .rows = 5, .cols = 10 });
+    defer t.deinit(testing.allocator);
+
+    // Enable grapheme clustering
+    t.modes.set(.grapheme_cluster, true);
+
+    // স্ত্রী মি: wcwidth counts স ত র ী and ম ি, so 4 + 1 + 2 cells.
+    for ([_]u21{ 0x09B8, 0x09CD, 0x09A4, 0x09CD, 0x09B0, 0x09C0, ' ', 0x09AE, 0x09BF }) |cp| {
+        try t.print(cp);
+    }
+    try testing.expectEqual(@as(usize, 7), t.screens.active.cursor.x);
+
+    const expected = [_]struct { cp: u21, extra: []const u21 }{
+        .{ .cp = 0x09B8, .extra = &.{0x09CD} },
+        .{ .cp = 0x09A4, .extra = &.{0x09CD} },
+        .{ .cp = 0x09B0, .extra = &.{} },
+        .{ .cp = 0x09C0, .extra = &.{} },
+        .{ .cp = ' ', .extra = &.{} },
+        .{ .cp = 0x09AE, .extra = &.{} },
+        .{ .cp = 0x09BF, .extra = &.{} },
+    };
+    for (expected, 0..) |e, x| {
+        const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = @intCast(x), .y = 0 } }).?;
+        const cell = list_cell.cell;
+        try testing.expectEqual(e.cp, cell.content.codepoint.data);
+        try testing.expectEqual(Cell.Wide.narrow, cell.wide);
+        if (e.extra.len == 0) {
+            try testing.expect(!cell.hasGrapheme());
+        } else {
+            try testing.expectEqualSlices(u21, e.extra, list_cell.node.page().lookupGrapheme(cell).?);
+        }
+    }
+}
+
+test "Terminal: print grapheme made wide by VS16 on next line" {
     var t = try init(testing.io, testing.allocator, .{ .rows = 5, .cols = 3 });
     defer t.deinit(testing.allocator);
 
@@ -7910,15 +7937,13 @@ test "Terminal: print Devanagari grapheme should be wide on next line" {
 
     t.cursorRight(2);
 
-    // क्‍ष
-    try t.print(0x0915);
-    try t.print(0x094D);
-    try t.print(0x200D);
+    // ❤ (narrow on its own)
+    try t.print(0x2764);
     try testing.expectEqual(@as(usize, 2), t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.pending_wrap);
 
-    // This one increases the width to wide
-    try t.print(0x0937);
+    // VS16 makes it wide
+    try t.print(0xFE0F);
 
     // We should have 2 cells taken up. It is one character but "wide".
     try testing.expectEqual(@as(usize, 1), t.screens.active.cursor.y);
@@ -7934,12 +7959,12 @@ test "Terminal: print Devanagari grapheme should be wide on next line" {
         try testing.expectEqual(Cell.Wide.spacer_head, cell.wide);
     }
     {
-        // Devanagari grapheme is wide
+        // The grapheme is wide
         const list_cell = t.screens.active.pages.getCell(.{ .screen = .{ .x = 0, .y = 1 } }).?;
         const cell = list_cell.cell;
-        try testing.expectEqual(@as(u21, 0x0915), cell.content.codepoint.data);
+        try testing.expectEqual(@as(u21, 0x2764), cell.content.codepoint.data);
         try testing.expect(cell.hasGrapheme());
-        try testing.expectEqualSlices(u21, &.{ 0x094D, 0x200D, 0x0937 }, list_cell.node.page().lookupGrapheme(cell).?);
+        try testing.expectEqualSlices(u21, &.{0xFE0F}, list_cell.node.page().lookupGrapheme(cell).?);
         try testing.expectEqual(Cell.Wide.wide, cell.wide);
     }
     {
@@ -7949,7 +7974,7 @@ test "Terminal: print Devanagari grapheme should be wide on next line" {
     }
 }
 
-test "Terminal: print Devanagari grapheme should be wide on next page" {
+test "Terminal: print grapheme made wide by VS16 on next page" {
     const rows = pagepkg.std_capacity.rows;
     const cols = pagepkg.std_capacity.cols;
     var t = try init(testing.io, testing.allocator, .{ .rows = rows, .cols = cols });
@@ -7969,15 +7994,13 @@ test "Terminal: print Devanagari grapheme should be wide on next page" {
     try testing.expectEqual(cols - 1, t.screens.active.cursor.x);
     try testing.expectEqual(rows - 1, t.screens.active.cursor.y);
 
-    // क्‍ष
-    try t.print(0x0915);
-    try t.print(0x094D);
-    try t.print(0x200D);
+    // ❤ (narrow on its own)
+    try t.print(0x2764);
     try testing.expectEqual(cols - 1, t.screens.active.cursor.x);
     try testing.expect(t.screens.active.cursor.pending_wrap);
 
-    // This one increases the width to wide
-    try t.print(0x0937);
+    // VS16 makes it wide
+    try t.print(0xFE0F);
 
     // We should have 2 cells taken up. It is one character but "wide".
     try testing.expectEqual(rows - 1, t.screens.active.cursor.y);
@@ -7993,12 +8016,12 @@ test "Terminal: print Devanagari grapheme should be wide on next page" {
         try testing.expectEqual(Cell.Wide.spacer_head, cell.wide);
     }
     {
-        // Devanagari grapheme is wide
+        // The grapheme is wide
         const list_cell = t.screens.active.pages.getCell(.{ .active = .{ .x = 0, .y = rows - 1 } }).?;
         const cell = list_cell.cell;
-        try testing.expectEqual(@as(u21, 0x0915), cell.content.codepoint.data);
+        try testing.expectEqual(@as(u21, 0x2764), cell.content.codepoint.data);
         try testing.expect(cell.hasGrapheme());
-        try testing.expectEqualSlices(u21, &.{ 0x094D, 0x200D, 0x0937 }, list_cell.node.page().lookupGrapheme(cell).?);
+        try testing.expectEqualSlices(u21, &.{0xFE0F}, list_cell.node.page().lookupGrapheme(cell).?);
         try testing.expectEqual(Cell.Wide.wide, cell.wide);
     }
     {
