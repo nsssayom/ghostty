@@ -39,6 +39,14 @@ pub const Shaper = struct {
     /// with glyph indices in the buffer.
     codepoints: std.ArrayList(Codepoint) = .empty,
 
+    /// A second buffer, used to shape one script at a time when a run
+    /// mixes scripts (e.g. Latin and Bengali on one line).
+    hb_seg: harfbuzz.Buffer,
+
+    /// Whether the current run has a codepoint outside ASCII. A run of
+    /// ASCII alone is Latin and Common, one script, and is not segmented.
+    non_ascii: bool = false,
+
     const Codepoint = struct {
         cluster: u32,
         codepoint: u32,
@@ -88,6 +96,7 @@ pub const Shaper = struct {
         return Shaper{
             .alloc = alloc,
             .hb_buf = try harfbuzz.Buffer.create(),
+            .hb_seg = try harfbuzz.Buffer.create(),
             .cell_buf = .empty,
             .hb_feats = hb_feats,
         };
@@ -95,6 +104,7 @@ pub const Shaper = struct {
 
     pub fn deinit(self: *Shaper) void {
         self.hb_buf.destroy();
+        self.hb_seg.destroy();
         self.cell_buf.deinit(self.alloc);
         self.alloc.free(self.hb_feats);
         self.codepoints.deinit(self.alloc);
@@ -143,28 +153,112 @@ pub const Shaper = struct {
                 break :i default_features.len;
             };
 
-            harfbuzz.shape(face.hb_font, self.hb_buf, self.hb_feats[i..]);
+            const feats = self.hb_feats[i..];
+            self.cell_buf.clearRetainingCapacity();
+
+            // This keeps track of the current x and y offsets (sum of advances)
+            // and the furthest cluster we've seen so far (max).
+            var run_offset: RunOffset = .{};
+
+            // This keeps track of the cell starting x and cluster.
+            var cell_offset: CellOffset = .{};
+
+            // A run can mix scripts (a Latin command line with Bengali
+            // arguments), but HarfBuzz shapes a buffer as one script: the
+            // Bengali would be shaped as Latin, so its conjuncts and vowel
+            // signs would never form. Shape each script segment in a buffer
+            // of its own instead, placing the results one after another.
+            const cps = self.codepoints.items;
+            var start: usize = 0;
+            var end = if (self.non_ascii) scriptSegmentEnd(cps, 0) else cps.len;
+            if (end == cps.len) {
+                // One script, the common case: shape the run's own buffer.
+                harfbuzz.shape(face.hb_font, self.hb_buf, feats);
+                try self.place(self.hb_buf, &run_offset, &cell_offset);
+                return self.cell_buf.items;
+            }
+
+            while (true) {
+                self.hb_seg.reset();
+                self.hb_seg.setContentType(.unicode);
+                self.hb_seg.setClusterLevel(.monotone_graphemes);
+                self.hb_seg.setDirection(.ltr);
+                for (cps[start..end], start..) |cp, idx| {
+                    // The cluster is the index into `codepoints`, as in
+                    // the run's own buffer.
+                    self.hb_seg.add(cp.codepoint, @intCast(idx));
+                }
+                self.hb_seg.guessSegmentProperties();
+                harfbuzz.shape(face.hb_font, self.hb_seg, feats);
+                try self.place(self.hb_seg, &run_offset, &cell_offset);
+
+                if (end == cps.len) break;
+                start = end;
+                end = scriptSegmentEnd(cps, start);
+            }
+
+            return self.cell_buf.items;
         }
 
-        // If our buffer is empty, we short-circuit the rest of the work
-        // return nothing.
+        // Special-case fonts are not shaped: codepoints are glyph indexes.
+        self.cell_buf.clearRetainingCapacity();
         if (self.hb_buf.getLength() == 0) return self.cell_buf.items[0..0];
-        const info = self.hb_buf.getGlyphInfos();
-        const pos = self.hb_buf.getGlyphPositions() orelse return error.HarfbuzzFailed;
+        var run_offset: RunOffset = .{};
+        var cell_offset: CellOffset = .{};
+        try self.place(self.hb_buf, &run_offset, &cell_offset);
+        return self.cell_buf.items;
+    }
+
+    /// Returns the end of the script segment of `cps` that starts at
+    /// `start`. Common and Inherited codepoints (spaces, punctuation,
+    /// digits, combining marks) stay in the segment they are in.
+    fn scriptSegmentEnd(cps: []const Codepoint, start: usize) usize {
+        const funcs = harfbuzz.c.hb_unicode_funcs_get_default();
+        var segment: harfbuzz.Script = .common;
+        for (cps[start..], start..) |cp, idx| {
+            const script: harfbuzz.Script = switch (cp.codepoint) {
+                // ASCII is answered without a call into HarfBuzz.
+                'A'...'Z', 'a'...'z' => .latin,
+                0...'@', '['...'`', '{'...0x7F => continue,
+                else => @fromBackingInt(@intCast(
+                    harfbuzz.c.hb_unicode_script(funcs, cp.codepoint),
+                )),
+            };
+            switch (script) {
+                .common, .inherited, .unknown => continue,
+                else => {},
+            }
+            if (segment == .common) {
+                segment = script;
+            } else if (script != segment) {
+                return idx;
+            }
+        }
+        return cps.len;
+    }
+
+    /// Turn a shaped buffer into cells, continuing from the given offsets.
+    fn place(
+        self: *Shaper,
+        buf: harfbuzz.Buffer,
+        run_offset_ptr: *RunOffset,
+        cell_offset_ptr: *CellOffset,
+    ) !void {
+        if (buf.getLength() == 0) return;
+        const info = buf.getGlyphInfos();
+        const pos = buf.getGlyphPositions() orelse return error.HarfbuzzFailed;
 
         // This is perhaps not true somewhere, but we currently assume it is true.
         // If it isn't true, I'd like to catch it and learn more.
         assert(info.len == pos.len);
 
-        // This keeps track of the current x and y offsets (sum of advances)
-        // and the furthest cluster we've seen so far (max).
-        var run_offset: RunOffset = .{};
+        var run_offset = run_offset_ptr.*;
+        var cell_offset = cell_offset_ptr.*;
+        defer {
+            run_offset_ptr.* = run_offset;
+            cell_offset_ptr.* = cell_offset;
+        }
 
-        // This keeps track of the cell starting x and cluster.
-        var cell_offset: CellOffset = .{};
-
-        // Convert all our info/pos to cells and set it.
-        self.cell_buf.clearRetainingCapacity();
         for (info, pos) |info_v, pos_v| {
             // info_v.cluster is the index into our codepoints array. We use it
             // to get the original cluster.
@@ -252,8 +346,6 @@ pub const Shaper = struct {
             // log.warn("i={} info={} pos={} cell={}", .{ i, info_v, pos_v, self.cell_buf.items[i] });
         }
         //log.warn("----------------", .{});
-
-        return self.cell_buf.items;
     }
 
     /// The hooks for RunIterator.
@@ -280,6 +372,7 @@ pub const Shaper = struct {
             self.shaper.hb_buf.setClusterLevel(.monotone_graphemes);
 
             self.shaper.codepoints.clearRetainingCapacity();
+            self.shaper.non_ascii = false;
 
             // We don't support RTL text because RTL in terminals is messy.
             // Its something we want to improve. For now, we force LTR because
@@ -298,6 +391,7 @@ pub const Shaper = struct {
                 .cluster = cluster,
                 .codepoint = cp,
             });
+            if (cp >= 0x80) self.shaper.non_ascii = true;
         }
 
         pub fn finalize(self: RunIteratorHook) void {
@@ -1642,6 +1736,48 @@ test "shape Bengali vowel sign split around its consonant" {
     for (cells) |cell| try testing.expectEqual(@as(u16, 0), cell.x);
     try testing.expect(cells[0].x_offset < cells[1].x_offset);
     try testing.expect(cells[1].x_offset < cells[2].x_offset);
+}
+
+test "shape script segments" {
+    const testing = std.testing;
+
+    // git কি "কি।" ok
+    const text = [_]u32{
+        'g', 'i', 't', ' ', 0x0995, 0x09BF, ' ', '"', 0x0995, 0x09BF, 0x0964, '"', ' ', 'o', 'k',
+    };
+    var cps: [text.len]Shaper.Codepoint = undefined;
+    for (text, &cps) |c, *cp| cp.* = .{ .cluster = 0, .codepoint = c };
+
+    // The Bengali segment starts at its first letter. The spaces, quotes
+    // and U+0964 (the Bengali full stop, Script=Common) after it stay in
+    // it until the next Latin letter.
+    try testing.expectEqual(@as(usize, 4), Shaper.scriptSegmentEnd(&cps, 0));
+    try testing.expectEqual(@as(usize, 13), Shaper.scriptSegmentEnd(&cps, 4));
+    try testing.expectEqual(cps.len, Shaper.scriptSegmentEnd(&cps, 13));
+}
+
+test "shape Bengali after Latin in one run" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = testShaperWithDiscoveredFont(
+        alloc,
+        "Noto Sans Bengali",
+    ) catch return error.SkipZigTest;
+    defer testdata.deinit();
+
+    // A Latin word before Bengali in the same run must not stop the Bengali
+    // from being shaped as Bengali: the vowel sign I still comes first.
+    var buf: [16]font.shape.Cell = undefined;
+    const cells = try testShapeRow(alloc, &testdata, "ab \u{0995}\u{09BF}", &buf);
+
+    const face = try testdata.grid.resolver.collection.getFace(.{});
+    const sign_i = face.glyphIndex(0x09BF).?;
+    try testing.expectEqual(@as(usize, 5), cells.len);
+    try testing.expectEqual(sign_i, cells[3].glyph_index);
+    try testing.expectEqual(@as(u16, 3), cells[3].x);
+    try testing.expectEqual(@as(u16, 3), cells[4].x);
+    try testing.expect(cells[3].x_offset < cells[4].x_offset);
 }
 
 test "shape Bengali ligatures with out of order vowels" {
