@@ -265,10 +265,19 @@ pub const Shaper = struct {
             self.shaper.hb_buf.reset();
             self.shaper.hb_buf.setContentType(.unicode);
 
-            // We set the cluster level to `characters` to give us the most
-            // granularity, matching the CoreText shaper, and allowing us
-            // to use our same ligature detection heuristics.
-            self.shaper.hb_buf.setClusterLevel(.characters);
+            // We set the cluster level to `monotone_graphemes`: marks (accents,
+            // and the vowel signs and virama of Indic scripts) join the cluster
+            // of their base, and a syllable that the script reorders (a
+            // Bengali vowel sign such as U+09BF drawn before its consonant) is
+            // merged into its leftmost cluster. Glyphs are then snapped to the
+            // grid between graphemes only, and inside a grapheme they keep the
+            // font's own positions. With `characters`, the first glyph of a
+            // reordered syllable carries the cluster of a later cell and the
+            // syllable is drawn a cell too far right; and a vowel sign split
+            // around its consonant (U+09CB) is snapped to a cell edge in the
+            // middle of the syllable. Text without marks or reordering
+            // (Latin, ligatures) clusters exactly as with `characters`.
+            self.shaper.hb_buf.setClusterLevel(.monotone_graphemes);
 
             self.shaper.codepoints.clearRetainingCapacity();
 
@@ -1217,12 +1226,16 @@ test "shape Devanagari string" {
     try testing.expect(run != null);
     const cells = try shaper.shape(run.?);
 
+    // Vowel signs and the reph belong to the grapheme of their consonant,
+    // so they are placed from that grapheme's cell: the vowel sign AA (cell
+    // 2) with PA (cell 1), and the reph-carrying TTA (cell 4) with the RA
+    // that starts its syllable (cell 3).
     try testing.expectEqual(@as(usize, 8), cells.len);
     try testing.expectEqual(@as(u16, 0), cells[0].x);
     try testing.expectEqual(@as(u16, 1), cells[1].x);
-    try testing.expectEqual(@as(u16, 2), cells[2].x);
-    try testing.expectEqual(@as(u16, 4), cells[3].x);
-    try testing.expectEqual(@as(u16, 4), cells[4].x);
+    try testing.expectEqual(@as(u16, 1), cells[2].x);
+    try testing.expectEqual(@as(u16, 3), cells[3].x);
+    try testing.expectEqual(@as(u16, 3), cells[4].x);
     try testing.expectEqual(@as(u16, 5), cells[5].x);
     try testing.expectEqual(@as(u16, 5), cells[6].x);
     try testing.expectEqual(@as(u16, 6), cells[7].x);
@@ -1534,18 +1547,101 @@ test "shape Chakma vowel sign with ligature (vowel sign renders first)" {
         const cells = try shaper.shape(run);
         try testing.expectEqual(@as(usize, 4), cells.len);
         try testing.expectEqual(@as(u16, 0), cells[0].x);
-        // See the giant "We need to reset the `cell_offset`" comment, but here
-        // we should technically have the rest of these be `x` of 1, but that
-        // would require going back in the stream to adjust past cells, and
-        // we don't take on that complexity.
-        try testing.expectEqual(@as(u16, 0), cells[1].x);
-        try testing.expectEqual(@as(u16, 0), cells[2].x);
-        try testing.expectEqual(@as(u16, 0), cells[3].x);
+        // With `monotone_graphemes` the reordered vowel sign is merged into
+        // the cluster of the grapheme it belongs to, so the rest of these
+        // are placed from that grapheme's cell.
+        try testing.expectEqual(@as(u16, 1), cells[1].x);
+        try testing.expectEqual(@as(u16, 1), cells[2].x);
+        try testing.expectEqual(@as(u16, 1), cells[3].x);
 
         // The vowel sign U renders before the TAA:
         try testing.expect(cells[1].x_offset < cells[2].x_offset);
     }
     try testing.expectEqual(@as(usize, 1), count);
+}
+
+/// Shape the first row of `text` (legacy widths) with a discovered font.
+fn testShapeRow(
+    alloc: Allocator,
+    testdata: *TestShaper,
+    text: []const u8,
+    out: []font.shape.Cell,
+) ![]font.shape.Cell {
+    const io = std.testing.io;
+    var t = try terminal.Terminal.init(io, alloc, .{ .cols = 30, .rows = 3 });
+    defer t.deinit(alloc);
+    t.modes.set(.grapheme_cluster, false);
+
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice(text);
+
+    var state: terminal.RenderState = .empty;
+    defer state.deinit(alloc);
+    try state.update(alloc, &t);
+
+    var shaper = &testdata.shaper;
+    var it = shaper.runIterator(.{
+        .grid = testdata.grid,
+        .cells = state.row_data.get(0).cells.slice(),
+    });
+    var n: usize = 0;
+    while (try it.next(alloc)) |run| {
+        for (try shaper.shape(run)) |cell| {
+            out[n] = cell;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+test "shape Bengali vowel sign drawn before its consonant" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = testShaperWithDiscoveredFont(
+        alloc,
+        "Noto Sans Bengali",
+    ) catch return error.SkipZigTest;
+    defer testdata.deinit();
+
+    // KA + vowel sign I, then KA. Legacy widths give KA cell 0, the vowel
+    // sign cell 1 and the second KA cell 2. The vowel sign is drawn first,
+    // so the syllable must be placed from cell 0, not from the vowel sign's
+    // own cell.
+    var buf: [16]font.shape.Cell = undefined;
+    const cells = try testShapeRow(alloc, &testdata, "\u{0995}\u{09BF}\u{0995}", &buf);
+
+    const face = try testdata.grid.resolver.collection.getFace(.{});
+    const sign_i = face.glyphIndex(0x09BF).?;
+    try testing.expectEqual(@as(usize, 3), cells.len);
+    try testing.expectEqual(sign_i, cells[0].glyph_index);
+    try testing.expectEqual(@as(u16, 0), cells[0].x);
+    try testing.expectEqual(@as(u16, 0), cells[1].x);
+    try testing.expect(cells[0].x_offset < cells[1].x_offset);
+    try testing.expectEqual(@as(u16, 2), cells[2].x);
+}
+
+test "shape Bengali vowel sign split around its consonant" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var testdata = testShaperWithDiscoveredFont(
+        alloc,
+        "Noto Sans Bengali",
+    ) catch return error.SkipZigTest;
+    defer testdata.deinit();
+
+    // KA + vowel sign O, which HarfBuzz splits into E before the KA and AA
+    // after it. All three glyphs belong to one grapheme and keep the font's
+    // own positions, in order.
+    var buf: [16]font.shape.Cell = undefined;
+    const cells = try testShapeRow(alloc, &testdata, "\u{0995}\u{09CB}", &buf);
+
+    try testing.expectEqual(@as(usize, 3), cells.len);
+    for (cells) |cell| try testing.expectEqual(@as(u16, 0), cell.x);
+    try testing.expect(cells[0].x_offset < cells[1].x_offset);
+    try testing.expect(cells[1].x_offset < cells[2].x_offset);
 }
 
 test "shape Bengali ligatures with out of order vowels" {
